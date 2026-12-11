@@ -8,11 +8,24 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import review  # noqa: E402
+
+# A cmux on this machine's PATH would design-check every package here; DesignTests gives its own.
+NO_CMUX = mock.patch.object(review, "cmux_binary", return_value=None)
+
+
+def setUpModule():
+    NO_CMUX.start()
+
+
+def tearDownModule():
+    NO_CMUX.stop()
+
 
 API = "https://api.github.com"
 DL = "https://github.com/dl"
@@ -190,6 +203,87 @@ class ExtensionTests(unittest.TestCase):
         self.assertIn("by hand", result.warnings[0])
 
 
+WIDGET = {**MANIFEST, "files": ["dist/", "preview/"]}
+SCENES = b'{"cmux.widget/1 small": {"ops": []}}'
+
+
+def fake_cmux(folder: Path, report: dict | None, code: int = 0, stderr: str = "") -> str:
+    """A `cmux` in `folder` that records its arguments and the unpacked folder's files, then prints `report`."""
+    log = folder / "log.json"
+    script = folder / "cmux"
+    out = json.dumps(report) if report is not None else ""
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "d = sys.argv[4]\n"
+        "files = sorted(os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) for f in fs)\n"
+        f"open({str(log)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'files': files}}))\n"
+        f"sys.stdout.write({out!r})\n"
+        f"sys.stderr.write({stderr!r})\n"
+        f"sys.exit({code})\n"
+    )
+    script.chmod(0o755)
+    return str(script)
+
+
+def widget_package(prefix: str = "") -> bytes:
+    return tarball({"cmux-app.v2.json": j(WIDGET), "dist/main.js": b"1;\n", "preview/scenes.json": SCENES}, prefix=prefix)
+
+
+class DesignTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def review_with(self, cmux: str | None, package: bytes | None = None):
+        with mock.patch.object(review, "cmux_binary", return_value=cmux):
+            return run(ENTRY, extension_repo(manifest=WIDGET, package=package or widget_package()))
+
+    def calls(self, cmux: str) -> dict:
+        return json.loads((Path(cmux).parent / "log.json").read_text())
+
+    def test_clean_scenes_pass(self):
+        cmux = fake_cmux(self.tmp, {"ok": True, "missing": None, "warnings": 0,
+                          "scenes": [{"scene": "preview/scenes.json:cmux.widget/1 small", "design": []}]})
+        result = self.review_with(cmux, widget_package(prefix="focus/"))
+        self.assertEqual(result.errors, [])
+        self.assertIn("design (1 recorded scene, no warning)", result.checked)
+        call = self.calls(cmux)
+        self.assertEqual(call["argv"][:3], ["ext", "design", "--listing"])
+        self.assertEqual(call["argv"][4:], ["--json"])
+        # The package's top folder is stripped: the CLI sees the manifest at the folder's top.
+        self.assertEqual(call["files"], ["cmux-app.v2.json", "dist/main.js", "preview/scenes.json"])
+
+    def test_any_warning_refuses_with_its_fix(self):
+        cmux = fake_cmux(self.tmp, {"ok": False, "missing": None, "warnings": 1, "scenes": [
+            {"scene": "preview/scenes.json:cmux.widget/1 small", "design": [
+                {"check": "space", "node": "Stack#root", "message": "gap 5 is not on the space scale",
+                 "fix": "use 6", "count": 2}]}]}, code=1)
+        result = self.review_with(cmux)
+        self.assertEqual(len(result.errors), 1)
+        error = result.errors[0]
+        self.assertIn("design: `preview/scenes.json:cmux.widget/1 small`: space at Stack#root", error)
+        self.assertIn("gap 5 is not on the space scale (x2); fix: use 6", error)
+
+    def test_no_recorded_scenes_refuses(self):
+        cmux = fake_cmux(self.tmp, {"ok": False, "missing": "no recorded scenes: run cmux ext shot --record",
+                          "warnings": 0, "scenes": []}, code=1)
+        result = self.review_with(cmux)
+        self.assertEqual(result.errors, ["design: no recorded scenes: run cmux ext shot --record"])
+
+    def test_cli_failure_refuses(self):
+        cmux = fake_cmux(self.tmp, None, code=4, stderr="cmux: x: no cmux-app.json that reads\n")
+        result = self.review_with(cmux)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("design check failed (exit 4): cmux: x: no cmux-app.json that reads", result.errors[0])
+
+    def test_no_cmux_leaves_it_to_a_reviewer(self):
+        result = self.review_with(None)
+        self.assertEqual(result.errors, [])
+        self.assertTrue(any("cmux ext design --listing" in w and "by hand" in w for w in result.warnings))
+
+
 def raw(owner, repo, path, ref):
     return f"{API}/repos/{owner}/{repo}/contents/{review.urllib.parse.quote(path)}?ref={ref}"
 
@@ -349,6 +443,161 @@ class SetupTests(unittest.TestCase):
         result = run(self.ENTRY, self.repo({"id": "alice/other", "name": "x", "description": "y"}), "setups.json")
         self.assertTrue(any("cmuxSetup" in e for e in result.errors))
         self.assertTrue(any("differs from the entry id" in e for e in result.errors))
+
+
+NIGHTLY = "a" * 40
+OLDER = "b" * 40
+
+
+def appcast(*items):
+    body = "".join(
+        f"<item><sparkle:version>{build}</sparkle:version>"
+        f"<sparkle:shortVersionString>1.0.0-nightly.{build}</sparkle:shortVersionString>"
+        f'<cmux:sourceCommit xmlns:cmux="https://cmux.com/xml-namespaces/cmux">{sha}</cmux:sourceCommit></item>'
+        for build, sha in items
+    )
+    return f"<rss><channel>{body}</channel></rss>".encode()
+
+
+ROWS = [
+    {"key": "sidebar.density", "kind": "choice", "agent_settable": True, "validation": "portable",
+     "choices": [{"value": "compact"}, {"value": "comfortable"}], "accepts": ["compact"], "refuses": ["tiny", 1]},
+    {"key": "agentPane.display.width", "kind": "number", "agent_settable": True, "validation": "portable",
+     "range": {"min": 480, "max": 1400, "step": 10}, "accepts": [480, 736], "refuses": [100, "760", True]},
+    {"key": "appearance.themeFile", "kind": "text", "agent_settable": True, "validation": "portable",
+     "accepts": ["studio"], "refuses": [1]},
+    {"key": "sidebar.workspaceRow.icon", "kind": "toggle", "agent_settable": True, "validation": "portable",
+     "accepts": [True, False], "refuses": ["true", 1]},
+    {"key": "remote.ultra", "kind": "choice", "agent_settable": True, "validation": "portable",
+     "choices": [{"value": "off"}, {"value": "auto"}, {"value": "always"}], "accepts": ["auto"], "refuses": [True]},
+    {"key": "history.terminalCommands", "kind": "toggle", "agent_settable": False, "validation": "portable",
+     "accepts": [True], "refuses": [1]},
+]
+RETIRED = {"retired": [{"key": "remote.ultraMode", "reason": "now remote.ultra", "replaced_by": "remote.ultra",
+                        "values": [{"from": True, "to": "always"}]}]}
+TOKENS = {"interface": "cmux.agentPane.style/1", "tokens": [
+    {"name": "--cv-text", "kind": "color"},
+    {"name": "--cv-old-tint", "kind": "color", "replacedBy": "--cv-user-bubble-tint"},
+]}
+
+
+def nightly(rows=ROWS, tokens=None, skips_unknown=False, sha=NIGHTLY):
+    at = f"https://raw.githubusercontent.com/manaflow-ai/cmux/{sha}/"
+    files = {
+        review.NIGHTLY_APPCASTS[0]: appcast((4427140699701, sha), (4424316677601, OLDER)),
+        at + review.SETTINGS_SCHEMA: j({"version": 1, "rows": rows}),
+        at + review.RETIRED_KEYS: j(RETIRED),
+    }
+    if tokens is not None:
+        files[at + review.STYLE_TOKENS] = j(tokens)
+    if skips_unknown:
+        files[at + review.PUBLISHED_KEYS] = b"sidebar.density\n"
+    return files
+
+
+class SetupOnNightlyTests(unittest.TestCase):
+    ENTRY = {**ENTRY, "id": "alice/look", "repo": "alice/look"}
+
+    def repo(self, settings, css=None):
+        setup = {"cmuxSetup": 1, "id": "alice/look", "name": "Look", "description": "A look.", "version": "1.0.0",
+                 "cmuxProfile": 1, "settings": settings}
+        files = {
+            f"{API}/repos/alice/look/releases/latest": j({"tag_name": "v1.0.0"}),
+            raw("alice", "look", "cmux-setup.json", "v1.0.0"): j(setup),
+            **readme_at("alice", "look", "v1.0.0"),
+        }
+        if css is not None:
+            files[raw("alice", "look", "agent-pane/theme.css", "v1.0.0")] = css.encode()
+        return files
+
+    def check(self, settings, css=None, **target):
+        return run(self.ENTRY, {**self.repo(settings, css), **nightly(**target)}, "setups.json")
+
+    def test_newest_nightly_is_the_target(self):
+        sha, version = review.nightly_commit(FakeGitHub(nightly()))
+        self.assertEqual((sha, version), (NIGHTLY, "1.0.0-nightly.4427140699701"))
+
+    def test_setup_the_nightly_takes_passes(self):
+        result = self.check({"sidebar.density": "compact", "agentPane.display.width": 736,
+                             "appearance.themeFile": "studio", "sidebar.workspaceRow.icon": False})
+        self.assertEqual(result.errors, [])
+        self.assertTrue(any("1.0.0-nightly.4427140699701" in c for c in result.checked))
+
+    def test_unknown_key_refuses_until_the_nightly_skips_it(self):
+        result = self.check({"sidebar.look": "claude"})
+        self.assertTrue(any("`sidebar.look` is not one" in e and "refuses the whole setup" in e for e in result.errors))
+        result = self.check({"sidebar.look": "claude"}, skips_unknown=True)
+        self.assertEqual(result.errors, [])
+        self.assertTrue(any("`sidebar.look`" in w and "leaves it out" in w for w in result.warnings))
+
+    def test_renamed_key(self):
+        result = self.check({"remote.ultraMode": True})
+        self.assertTrue(any("renamed to `remote.ultra`" in e for e in result.errors))
+        result = self.check({"remote.ultraMode": True}, skips_unknown=True)
+        self.assertEqual(result.errors, [])
+        self.assertTrue(any("set `remote.ultra`" in w for w in result.warnings))
+
+    def test_values_the_row_refuses(self):
+        result = self.check({"sidebar.density": "tiny", "agentPane.display.width": 2000,
+                             "sidebar.workspaceRow.icon": "false", "appearance.themeFile": 3})
+        self.assertEqual(len(result.errors), 4, result.errors)
+        self.assertTrue(any("one of compact, comfortable" in e for e in result.errors))
+        self.assertTrue(any("480 to 1400" in e for e in result.errors))
+        self.assertEqual(self.check({"agentPane.display.width": True}).ok, False)
+
+    def test_key_only_the_person_sets(self):
+        result = self.check({"history.terminalCommands": True})
+        self.assertTrue(any("only the person can change" in e for e in result.errors))
+
+    def test_stylesheet_tokens(self):
+        css = ":root {\n  --cv-text: #eee;\n  --cv-old-tint: #333;\n  /* --cv-commented: 1px; */\n  --cv-made-up: red;\n}\n"
+        result = self.check({}, css=css, tokens=TOKENS)
+        self.assertEqual(result.errors, [])
+        self.assertTrue(any("`--cv-made-up`" in w and "paints nothing" in w for w in result.warnings))
+        self.assertTrue(any("renamed to `--cv-user-bubble-tint`" in w for w in result.warnings))
+        self.assertFalse(any("--cv-text`" in w or "--cv-commented" in w for w in result.warnings))
+        result = self.check({}, css=css)
+        self.assertTrue(any("publishes no" in w for w in result.warnings))
+
+    def test_unreadable_nightly_is_a_warning_in_review(self):
+        result = run(self.ENTRY, self.repo({"sidebar.look": "x"}), "setups.json")
+        self.assertEqual(result.errors, [])
+        self.assertTrue(any("could not read the cmux nightly" in w for w in result.warnings))
+
+    def test_cmux_ref_overrides_the_nightly(self):
+        files = {**self.repo({"sidebar.density": "compact"}), **nightly(sha=OLDER)}
+        del files[review.NIGHTLY_APPCASTS[0]]
+        gh = FakeGitHub(files)
+        gh.cmux_ref = OLDER
+        result = review.review_entry(gh, "setups.json", self.ENTRY, "added")
+        self.assertEqual(result.errors, [])
+        self.assertTrue(any(OLDER in c for c in result.checked))
+
+    def test_a_row_this_review_reads_differently_is_a_warning(self):
+        self.assertEqual([review.row_drift(row) for row in ROWS], [None] * len(ROWS))
+        odd = [*ROWS, {"key": "x.new", "kind": "brand_new_kind", "agent_settable": True, "validation": "portable"},
+               {"key": "x.width", "kind": "number", "agent_settable": True, "validation": "portable",
+                "range": {"min": 0, "max": 10}, "accepts": [20]}]
+        result = self.check({"x.new": "anything", "x.width": 20}, rows=odd)
+        self.assertEqual(result.errors, [])
+        self.assertTrue(any("`x.new`" in w and "new to this review" in w for w in result.warnings))
+        self.assertTrue(any("`x.width`" in w and "KIND_ACCEPTS" in w for w in result.warnings))
+
+    def test_added_setup_in_the_review_comment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, base = Path(tmp) / "root", Path(tmp) / "base"
+            root.mkdir()
+            base.mkdir()
+            for name in review.KINDS:
+                (root / name).write_text(json.dumps([self.ENTRY] if name == "setups.json" else []))
+                (base / name).write_text("[]")
+            out = Path(tmp) / "comment.md"
+            files = {**self.repo({"sidebar.look": "claude"}), **nightly()}
+            code = review.main(["--root", str(root), "--base-dir", str(base), "--out", str(out), "--quiet"], gh=FakeGitHub(files))
+            text = out.read_text()
+            self.assertEqual(code, 1)
+            self.assertIn("### FAIL: `alice/look`", text)
+            self.assertIn("`sidebar.look` is not one the cmux nightly 1.0.0-nightly.4427140699701", text)
 
 
 class FileTests(unittest.TestCase):
