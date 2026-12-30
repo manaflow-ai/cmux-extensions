@@ -12,5 +12,12 @@
     "author": "Manaflow",
     "description": "A sidebar section with a 15, 25 or 50 minute focus session: start, pause, reset, and a toast when the time is up.",
     "repo": "manaflow-ai/focus-timer"
+  },
+  {
+    "id": "peterkrejzl/cmux-claude-usage",
+    "name": "Claude usage",
+    "author": "Peter Krejzl",
+    "description": "Your Claude plan limits in the sidebar, one compact line each: 5-hour, weekly and per model, with the time to reset.",
+    "repo": "PeterKrejzl/cmux-claude-usage"
   }
 ]
